@@ -33,7 +33,11 @@ const XEMBED_REVEAL_DELAY = 1000;
 const XEMBED_QUICK_REVEAL_DELAY = 100;
 const RECENT_ROLE_TIME = 5 * 1000 * 1000;
 const PANEL_ZONES = ["left", "center", "right"];
+const MAX_INSTANCES = 5;
 const ARROW_AT_START = "start";
+// These settings are kept the same on every running instance.
+const SHARED_SETTINGS = ["collapse_new_icons", "item_visibility", "item_order", "icon_instance", "hidden_applets", "number_of_instances",
+                         "expand_on_hover", "hover_delay", "auto_collapse", "auto_collapse_delay"];
 
 Gettext.bindtextdomain(UUID, GLib.get_home_dir() + "/.local/share/locale");
 
@@ -47,6 +51,11 @@ function _(text) {
 
 function is_vertical_side(side) {
     return side === St.Side.LEFT || side === St.Side.RIGHT;
+}
+
+// Keeps long icon and applet names from stretching the menu rows.
+function truncate_name(name) {
+    return name.length > 30 ? name.slice(0, 29) + "…" : name;
 }
 
 function remove_source(source_id) {
@@ -495,6 +504,7 @@ class TrayDrawerApplet extends Applet.Applet {
         this.signals = new SignalManager.SignalManager(null);
         this.items = new Map();
         this.hidden_applet_actors = new Map();
+        this.xembed_icons = new Map();
         this.expanded = false;
         this.removed = false;
         this.auto_collapse_source_id = 0;
@@ -503,9 +513,13 @@ class TrayDrawerApplet extends Applet.Applet {
         this.sync_applets_source_id = 0;
         this.place_items_source_id = 0;
         this.refill_source_id = 0;
+        this.instance_count_source_id = 0;
         this.xembed_enabled = false;
+        this.xembed_listening = false;
         this.systray_has_run = false;
         this.recently_seen_roles = new Map();
+        this.instance_applet_id = String(instance_id);
+        this.syncing_instances = false;
 
         this.bind_settings(instance_id);
         this.state = this.compute_state();
@@ -537,16 +551,18 @@ class TrayDrawerApplet extends Applet.Applet {
     bind_settings(instance_id) {
         this.settings = new Settings.AppletSettings(this, UUID, instance_id);
 
-        let on_layout_changed = () => this.update_layout();
-        this.settings.bind("collapse-new-icons", "collapse_new_icons", on_layout_changed);
-        this.settings.bind("item-visibility", "item_visibility", on_layout_changed);
-        this.settings.bind("item-order", "item_order", on_layout_changed);
-        this.settings.bind("hidden-applets", "hidden_applets", () => this.sync_applets());
+        let on_shared_changed = prop => this.on_shared_setting_changed(prop);
+        this.settings.bind("collapse-new-icons", "collapse_new_icons", () => on_shared_changed("collapse_new_icons"));
+        this.settings.bind("item-visibility", "item_visibility", () => on_shared_changed("item_visibility"));
+        this.settings.bind("item-order", "item_order", () => on_shared_changed("item_order"));
+        this.settings.bind("icon-instance", "icon_instance", () => on_shared_changed("icon_instance"));
+        this.settings.bind("hidden-applets", "hidden_applets", () => on_shared_changed("hidden_applets"));
+        this.settings.bind("number-of-instances", "number_of_instances", () => this.on_instance_count_changed());
         this.settings.bind("arrow-position", "arrow_position", () => this.apply_arrow_position());
-        this.settings.bind("expand-on-hover", "expand_on_hover");
-        this.settings.bind("hover-delay", "hover_delay");
-        this.settings.bind("auto-collapse", "auto_collapse");
-        this.settings.bind("auto-collapse-delay", "auto_collapse_delay");
+        this.settings.bind("expand-on-hover", "expand_on_hover", () => on_shared_changed("expand_on_hover"));
+        this.settings.bind("hover-delay", "hover_delay", () => on_shared_changed("hover_delay"));
+        this.settings.bind("auto-collapse", "auto_collapse", () => on_shared_changed("auto_collapse"));
+        this.settings.bind("auto-collapse-delay", "auto_collapse_delay", () => on_shared_changed("auto_collapse_delay"));
     }
 
     get in_edit_mode() {
@@ -559,29 +575,248 @@ class TrayDrawerApplet extends Applet.Applet {
         return typeof size === "number" ? size : FALLBACK_ICON_SIZE;
     }
 
-    is_item_hidden(item) {
-        let choice = this.item_visibility[item.key];
+    is_key_hidden(key) {
+        let choice = (this.item_visibility || {})[key];
         if (choice === "hidden") return true;
         if (choice === "shown") return false;
         return this.collapse_new_icons;
     }
 
+    is_item_hidden(item) {
+        return this.is_key_hidden(item.key);
+    }
+
+    set_key_hidden(key, hidden) {
+        let visibility = Object.assign({}, this.item_visibility || {});
+        visibility[key] = hidden ? "hidden" : "shown";
+        this.update_shared("item_visibility", visibility);
+    }
+
     set_item_hidden(item, hidden) {
-        let visibility = Object.assign({}, this.item_visibility);
-        visibility[item.key] = hidden ? "hidden" : "shown";
-        this.item_visibility = visibility;
-        this.update_layout();
+        this.set_key_hidden(item.key, hidden);
     }
 
     set_applet_hidden(key, hidden) {
-        let applets = Object.assign({}, this.hidden_applets);
+        let applets = Object.assign({}, this.hidden_applets || {});
         if (hidden) {
             applets[key] = true;
         } else {
             delete applets[key];
         }
-        this.hidden_applets = applets;
+        this.update_shared("hidden_applets", applets);
+    }
+
+    // ------------------------------------------------------------------------
+    // Instances and shared state
+    // ------------------------------------------------------------------------
+
+    clone_value(value) {
+        if (value === null || typeof value !== "object") return value;
+        return JSON.parse(JSON.stringify(value));
+    }
+
+    values_equal(first, second) {
+        if (first === second) return true;
+        if (first === null || second === null) return false;
+        if (typeof first !== "object" || typeof second !== "object") return false;
+        return JSON.stringify(first) === JSON.stringify(second);
+    }
+
+    running_instances() {
+        let instances = AppletManager.getRunningInstancesForUuid(UUID);
+        if (!this.removed && instances.indexOf(this) === -1) {
+            instances = instances.concat([this]);
+        }
+        return instances;
+    }
+
+    // Lists our applet definitions in panel order: panel, zone, then order.
+    instance_definitions_in_order() {
+        let zone_index = definition => {
+            let index = PANEL_ZONES.indexOf(definition.location_label);
+            return index < 0 ? PANEL_ZONES.length : index;
+        };
+        return AppletManager.definitions
+            .filter(definition => definition && definition.uuid === UUID)
+            .sort((first, second) =>
+                ((parseInt(first.panelId) || 0) - (parseInt(second.panelId) || 0)) ||
+                (zone_index(first) - zone_index(second)) ||
+                (first.order - second.order) ||
+                ((parseInt(first.applet_id) || 0) - (parseInt(second.applet_id) || 0)));
+    }
+
+    instance_ids_in_order() {
+        return this.instance_definitions_in_order().map(definition => String(definition.applet_id));
+    }
+
+    // The first (leftmost) instance also owns the hidden non-tray applets.
+    is_primary_instance() {
+        let ids = this.instance_ids_in_order();
+        return !ids.length || ids[0] === this.instance_applet_id;
+    }
+
+    // Icons without a saved instance go to the first (leftmost) instance.
+    owner_of_key(key, ids = this.instance_ids_in_order()) {
+        if (!ids.length) return this.instance_applet_id;
+        let saved = (this.icon_instance || {})[key];
+        if (saved !== undefined && saved !== null && ids.indexOf(String(saved)) !== -1) {
+            return String(saved);
+        }
+        return ids[0];
+    }
+
+    owns_key(key, ids) {
+        return this.owner_of_key(key, ids) === this.instance_applet_id;
+    }
+
+    // Copies one shared setting to every running instance and refreshes them.
+    update_shared(prop, value) {
+        if (value === undefined) value = this[prop];
+        let instances = this.running_instances();
+        for (let instance of instances) {
+            instance[prop] = this.clone_value(value);
+        }
+        for (let instance of instances) {
+            instance.refresh_shared_change();
+        }
+    }
+
+    // Applies several shared settings at once, then refreshes every instance.
+    update_shared_many(changes) {
+        let instances = this.running_instances();
+        for (let instance of instances) {
+            for (let prop in changes) {
+                instance[prop] = this.clone_value(changes[prop]);
+            }
+        }
+        for (let instance of instances) {
+            instance.refresh_shared_change();
+        }
+    }
+
+    on_shared_setting_changed(prop) {
+        if (this.removed) return;
+        this.update_shared(prop);
+    }
+
+    // Refreshes only what a shared setting may have changed.
+    refresh_shared_change() {
+        if (this.removed) return;
+        this.reconcile_items();
+        this.place_items();
         this.sync_applets();
+        this.update_arrow();
+    }
+
+    // Picks the oldest instance as the source of shared settings and copies them around.
+    reconcile_shared_settings() {
+        let instances = this.running_instances()
+            .filter(instance => instance.settings)
+            .sort((first, second) => (parseInt(first.instance_applet_id) || 0) - (parseInt(second.instance_applet_id) || 0));
+        if (!instances.length) return;
+
+        let source = instances[0];
+        for (let prop of SHARED_SETTINGS) {
+            if (source[prop] === undefined) continue;
+            let value = this.clone_value(source[prop]);
+            for (let instance of instances) {
+                if (instance === source) continue;
+                if (!this.values_equal(instance[prop], value)) {
+                    instance[prop] = this.clone_value(value);
+                }
+            }
+        }
+
+        for (let instance of instances) {
+            instance.refresh_shared_change();
+        }
+    }
+
+    on_applet_instances_changed() {
+        if (this.removed || this.syncing_instances) return;
+        this.reconcile_shared_settings();
+        this.queue_instance_count_sync();
+    }
+
+    // Keeps the selector in step when instances are added or removed outside it.
+    queue_instance_count_sync() {
+        if (this.instance_count_source_id > 0) return;
+        this.instance_count_source_id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this.instance_count_source_id = 0;
+            if (this.removed || this.syncing_instances) {
+                return GLib.SOURCE_REMOVE;
+            }
+            let actual = this.instance_definitions_in_order().length;
+            if (actual >= 1 && parseInt(this.number_of_instances) !== actual) {
+                this.update_shared("number_of_instances", actual);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Instance count
+    // ------------------------------------------------------------------------
+
+    on_instance_count_changed() {
+        if (this.removed || this.syncing_instances) return;
+        let target = Math.max(1, Math.min(MAX_INSTANCES, parseInt(this.number_of_instances) || 1));
+        this.update_shared("number_of_instances", target);
+        this.sync_instance_count(target);
+    }
+
+    sync_instance_count(target) {
+        let definitions = this.instance_definitions_in_order();
+        if (definitions.length === target) return;
+
+        this.syncing_instances = true;
+        try {
+            if (definitions.length < target) {
+                this.add_instances(target - definitions.length, definitions);
+            } else {
+                this.remove_instances(definitions.length - target, definitions);
+            }
+        } finally {
+            this.syncing_instances = false;
+        }
+    }
+
+    // Appends instances to the right of the first instance's zone.
+    add_instances(count, definitions) {
+        if (!definitions.length) return;
+
+        let base = definitions[0];
+        let panel = `panel${base.panelId}`;
+        let location = base.location_label;
+        let raw = global.settings.get_strv("enabled-applets");
+        let max_order = -1;
+        for (let entry of raw.map(parse_applet_entry)) {
+            if (entry && entry.panel === panel && entry.location === location) {
+                max_order = Math.max(max_order, entry.order);
+            }
+        }
+
+        let next_id = global.settings.get_int("next-applet-id");
+        let added = [];
+        for (let index = 1; index <= count; index++) {
+            added.push(`${panel}:${location}:${max_order + index}:${UUID}:${next_id}`);
+            next_id++;
+        }
+        global.settings.set_int("next-applet-id", next_id);
+        global.settings.set_strv("enabled-applets", raw.concat(added));
+    }
+
+    // Drops the rightmost instances, never the first one.
+    remove_instances(count, definitions) {
+        let doomed = new Set(definitions.slice(definitions.length - count)
+            .map(definition => `${definition.uuid}#${definition.applet_id}`));
+        if (!doomed.size) return;
+
+        let kept = global.settings.get_strv("enabled-applets").filter(entry => {
+            let parsed = parse_applet_entry(entry);
+            return !parsed || !doomed.has(`${parsed.uuid}#${parsed.applet_id}`);
+        });
+        global.settings.set_strv("enabled-applets", kept);
     }
 
     // ------------------------------------------------------------------------
@@ -628,8 +863,8 @@ class TrayDrawerApplet extends Applet.Applet {
     }
 
     build_context_menu() {
-        this.icons_submenu = new PopupMenu.PopupSubMenuMenuItem(_("Tray icons shown on the panel"));
-        this.applets_submenu = new PopupMenu.PopupSubMenuMenuItem(_("Applets to hide"));
+        this.icons_submenu = new PopupMenu.PopupSubMenuMenuItem(_("Tray icons"));
+        this.applets_submenu = new PopupMenu.PopupSubMenuMenuItem(_("All applets"));
         this._applet_context_menu.addMenuItem(this.icons_submenu, 0);
         this._applet_context_menu.addMenuItem(this.applets_submenu, 1);
         this._applet_context_menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(), 2);
@@ -645,46 +880,209 @@ class TrayDrawerApplet extends Applet.Applet {
         this.fill_applets_submenu();
     }
 
-    fill_icons_submenu(focus_index = -1) {
-        this.icons_submenu.menu.removeAll();
-        let items = this.sorted_items();
-        items.forEach((item, index) => {
-            let switch_item = new PopupMenu.PopupSwitchMenuItem(item.label_text, !this.is_item_hidden(item));
-            switch_item.connect("toggled", (menu_item, shown) => this.set_item_hidden(item, !shown));
-            this.add_move_buttons(switch_item, index > 0, index < items.length - 1, offset => {
-                this.move_item(item, offset);
-                this.refill_submenu(this.icons_submenu, () => this.fill_icons_submenu(index + offset));
-            });
-            this.icons_submenu.menu.addMenuItem(switch_item);
+    xapp_label(proxy) {
+        let name = proxy.name || proxy.get_name();
+        return name.startsWith(XAPP_NAME_PREFIX) ? name.slice(XAPP_NAME_PREFIX.length) : name;
+    }
+
+    // Every tray icon currently known on the panel, keyed by the same key used in the settings.
+    known_icon_map() {
+        let icons = new Map();
+        for (let instance of this.running_instances()) {
+            if (instance.monitor) {
+                for (let proxy of instance.monitor.list_icons()) {
+                    if (this.is_role_replaced(proxy.name)) continue;
+                    let label = this.xapp_label(proxy);
+                    icons.set("xapp:" + label, label);
+                }
+            }
+            if (instance.xembed_icons) {
+                for (let role of instance.xembed_icons.keys()) {
+                    if (this.is_role_replaced(role)) continue;
+                    icons.set("xembed:" + role, role);
+                }
+            }
+        }
+        return icons;
+    }
+
+    // Splits every remembered icon, seen or not, into one list per instance in panel order.
+    group_keys_by_instance(icons = this.known_icon_map()) {
+        let ids = this.instance_ids_in_order();
+        let keys = new Set();
+        for (let key of this.item_order_keys()) keys.add(key);
+        for (let key of Object.keys(this.icon_instance || {})) keys.add(key);
+        for (let key of icons.keys()) keys.add(key);
+
+        let positions = new Map();
+        for (let [index, key] of this.item_order_keys().entries()) {
+            positions.set(key, index);
+        }
+        let ordered = [...keys].sort((first, second) => {
+            let first_position = positions.has(first) ? positions.get(first) : Infinity;
+            let second_position = positions.has(second) ? positions.get(second) : Infinity;
+            if (first_position !== second_position) return first_position < second_position ? -1 : 1;
+            return GLib.utf8_collate(String(first), String(second));
         });
-        if (items.length === 0) {
+
+        let groups = ids.map(() => []);
+        for (let key of ordered) {
+            let owner = this.owner_of_key(key, ids);
+            let index = ids.indexOf(owner);
+            if (index < 0) index = 0;
+            if (groups[index]) groups[index].push(key);
+        }
+        return { ids: ids, groups: groups, icons: icons };
+    }
+
+    // True when the icon has a visible neighbour or another instance to move into.
+    can_move_icon(key, offset) {
+        let { ids, groups, icons } = this.group_keys_by_instance();
+        let owner = this.owner_of_key(key, ids);
+        let group_index = ids.indexOf(owner);
+        if (group_index < 0) return false;
+        let visible = groups[group_index].filter(item_key => icons.has(item_key));
+        let position = visible.indexOf(key);
+        if (position < 0) return false;
+        if (position + offset >= 0 && position + offset < visible.length) return true;
+        let target = group_index + offset;
+        return target >= 0 && target < ids.length;
+    }
+
+    // Moves an icon inside its instance, or across the boundary into the neighbour instance.
+    move_icon_key(key, offset) {
+        let { ids, groups, icons } = this.group_keys_by_instance();
+        let owner = this.owner_of_key(key, ids);
+        let group_index = ids.indexOf(owner);
+        if (group_index < 0) return false;
+
+        let visible = groups[group_index].filter(item_key => icons.has(item_key));
+        let position = visible.indexOf(key);
+        if (position < 0) return false;
+
+        let flat = groups.reduce((all, group) => all.concat(group), []);
+        let neighbour = visible[position + offset];
+        let changed = {};
+
+        if (neighbour !== undefined) {
+            let first = flat.indexOf(key);
+            let second = flat.indexOf(neighbour);
+            if (first < 0 || second < 0) return false;
+            [flat[first], flat[second]] = [flat[second], flat[first]];
+        } else {
+            let target = group_index + offset;
+            if (target < 0 || target >= ids.length) return false;
+
+            let source_index = groups[group_index].indexOf(key);
+            if (source_index >= 0) groups[group_index].splice(source_index, 1);
+            if (offset > 0) {
+                groups[target].unshift(key);
+            } else {
+                groups[target].push(key);
+            }
+            flat = groups.reduce((all, group) => all.concat(group), []);
+            changed.icon_instance = Object.assign({}, this.icon_instance || {}, { [key]: ids[target] });
+        }
+
+        changed.item_order = flat;
+        this.update_shared_many(changed);
+        return true;
+    }
+
+    applet_menu_name(definition) {
+        if (definition.uuid === UUID) {
+            let index = this.instance_ids_in_order().indexOf(String(definition.applet_id));
+            return index >= 0 ? _("Group %d").format(index + 1) : _("Group");
+        }
+        let applet = definition.applet;
+        if (applet && applet._meta) return applet._(applet._meta.name);
+        return applet ? applet._uuid : definition.uuid;
+    }
+
+    fill_icons_submenu(focus_key = null) {
+        this.icons_submenu.menu.removeAll();
+        let { ids, groups, icons } = this.group_keys_by_instance();
+        let row_indexes = new Map();
+        let row_index = 0;
+        let has_icons = false;
+        let multiple = ids.length > 1;
+
+        ids.forEach((id, group_index) => {
+            if (multiple) {
+                if (group_index > 0) {
+                    this.icons_submenu.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+                    row_index++;
+                }
+                let header = new PopupMenu.PopupMenuItem(_("Group %d").format(group_index + 1), {
+                    reactive: false,
+                    style_class: "tray-drawer-instance-header"
+                });
+                this.icons_submenu.menu.addMenuItem(header);
+                row_index++;
+            }
+
+            for (let key of groups[group_index]) {
+                if (!icons.has(key)) continue;
+                has_icons = true;
+
+                let switch_item = new PopupMenu.PopupSwitchMenuItem(truncate_name(icons.get(key)), !this.is_key_hidden(key));
+                switch_item.connect("toggled", (menu_item, shown) => {
+                    this.set_key_hidden(key, !shown);
+                    menu_item.setToggleState(!this.is_key_hidden(key));
+                });
+                this.add_move_buttons(switch_item, this.can_move_icon(key, -1), this.can_move_icon(key, 1), offset => {
+                    this.move_icon_key(key, offset);
+                    this.refill_submenu(this.icons_submenu, () => this.fill_icons_submenu(key));
+                });
+                this.icons_submenu.menu.addMenuItem(switch_item);
+                row_indexes.set(key, row_index);
+                row_index++;
+            }
+        });
+
+        if (!has_icons) {
             let empty_item = new PopupMenu.PopupMenuItem(_("No tray icons"), { reactive: false });
             this.icons_submenu.menu.addMenuItem(empty_item);
         }
-        this.focus_submenu_row(this.icons_submenu, focus_index);
+        this.focus_submenu_row(this.icons_submenu, focus_key ? row_indexes.get(focus_key) : undefined);
     }
 
-    fill_applets_submenu(focus_index = -1) {
+    fill_applets_submenu(focus_key = null) {
         this.applets_submenu.menu.removeAll();
         let definitions = this.menu_applet_definitions();
-        definitions.forEach((definition, index) => {
+        let row_indexes = new Map();
+        let row_index = 0;
+        definitions.forEach(definition => {
             let key = `${definition.uuid}#${definition.applet_id}`;
-            let applet = definition.applet;
-            let name = applet._meta ? applet._(applet._meta.name) : applet._uuid;
-            let switch_item = new PopupMenu.PopupSwitchMenuItem(name, !!this.hidden_applets[key]);
-            switch_item.connect("toggled", (menu_item, hidden) => this.set_applet_hidden(key, hidden));
-            this.add_move_buttons(switch_item, this.find_applet_neighbour(definition, -1) !== null,
+            let name = truncate_name(this.applet_menu_name(definition));
+            let menu_item;
+            if (definition.uuid === UUID) {
+                // Tray groups are listed so other applets can be moved around them, not hidden.
+                menu_item = new PopupMenu.PopupMenuItem(name, {
+                    reactive: true,
+                    activate: false
+                });
+            } else {
+                menu_item = new PopupMenu.PopupSwitchMenuItem(name, !!this.hidden_applets[key]);
+                menu_item.connect("toggled", (switch_item, hidden) => {
+                    this.set_applet_hidden(key, hidden);
+                    switch_item.setToggleState(!!this.hidden_applets[key]);
+                });
+            }
+            this.add_move_buttons(menu_item, this.find_applet_neighbour(definition, -1) !== null,
                                   this.find_applet_neighbour(definition, 1) !== null, offset => {
                 this.move_applet(definition, offset);
-                this.refill_submenu(this.applets_submenu, () => this.fill_applets_submenu(index + offset));
+                this.refill_submenu(this.applets_submenu, () => this.fill_applets_submenu(key));
             });
-            this.applets_submenu.menu.addMenuItem(switch_item);
+            this.applets_submenu.menu.addMenuItem(menu_item);
+            row_indexes.set(key, row_index);
+            row_index++;
         });
-        this.focus_submenu_row(this.applets_submenu, focus_index);
+        this.focus_submenu_row(this.applets_submenu, focus_key ? row_indexes.get(focus_key) : undefined);
     }
 
-    // Puts up and down arrows beside the switch; the button takes the click so the switch stays as it is.
-    add_move_buttons(switch_item, can_move_up, can_move_down, on_move) {
+    // Puts the up and down arrows to the left of the row; the button takes the click so the switch stays as it is.
+    add_move_buttons(menu_item, can_move_up, can_move_down, on_move) {
         let box = new St.BoxLayout({ y_align: Clutter.ActorAlign.CENTER });
         for (let [icon_name, offset, enabled] of [["go-up-symbolic", -1, can_move_up], ["go-down-symbolic", 1, can_move_down]]) {
             let button = new St.Button({
@@ -701,10 +1099,7 @@ class TrayDrawerApplet extends Applet.Applet {
             box.add_child(button);
         }
 
-        let switch_actor = switch_item._statusBin.child;
-        switch_item._statusBin.child = null;
-        box.add_child(switch_actor);
-        switch_item._statusBin.child = box;
+        menu_item.addActor(box, { position: 0, span: 0, align: St.Align.START });
     }
 
     // Refills once Cinnamon has taken in the change, moving key focus off the rows first,
@@ -754,33 +1149,14 @@ class TrayDrawerApplet extends Applet.Applet {
         return [...new Set(order.filter(key => typeof key === "string"))];
     }
 
-    // Swaps an icon with its neighbour on screen, writing every present icon into item-order first.
-    move_item(item, offset) {
-        let items = this.sorted_items();
-        let index = items.indexOf(item);
-        let neighbour = items[index + offset];
-        if (index < 0 || !neighbour || neighbour.key === item.key) {
-            return;
-        }
-
-        let order = this.item_order_keys();
-        for (let present of items) {
-            if (!order.includes(present.key)) {
-                order.push(present.key);
-            }
-        }
-        swap_entries(order, order.indexOf(item.key), order.indexOf(neighbour.key));
-        this.item_order = order;
-        this.place_items();
-    }
-
     // Works out once which icons and applets are tucked away, for the arrow to read.
     compute_state() {
         let hidden_items = this.in_edit_mode ? [] :
             this.sorted_items().filter(item => this.is_item_hidden(item) && item.actor.visible);
         return {
             hidden_items: hidden_items,
-            has_hidden_applets: this.panel_applets().some(([key]) => this.hidden_applets[key])
+            has_hidden_applets: this.is_primary_instance() &&
+                this.panel_applets().some(([key]) => !key.startsWith(UUID + "#") && (this.hidden_applets || {})[key])
         };
     }
 
@@ -788,13 +1164,20 @@ class TrayDrawerApplet extends Applet.Applet {
     place_items() {
         this.place_items_source_id = remove_source(this.place_items_source_id);
 
+        let visible = false;
         for (let item of this.sorted_items()) {
             // Panel edit mode puts every icon on the panel so the whole tray can be seen.
             let hidden = !this.in_edit_mode && this.is_item_hidden(item);
             let target = hidden ? this.drawer_box : this.pinned_box;
             move_actor(item.actor, target);
             target.set_child_at_index(item.actor, -1);
+            if (!hidden) {
+                visible = true;
+            }
         }
+
+        // Only the first instance has a drawer, so the others appear only with their visible icons.
+        this.actor.visible = this.is_primary_instance() || visible || this.in_edit_mode;
 
         this.state = this.compute_state();
         this.update_drawer();
@@ -856,7 +1239,7 @@ class TrayDrawerApplet extends Applet.Applet {
 
     // The arrow points toward where the hidden icons will appear.
     update_arrow() {
-        this.arrow_button.visible = this.state.hidden_items.length > 0 || this.state.has_hidden_applets || this.in_edit_mode;
+        this.arrow_button.visible = this.is_primary_instance();
 
         let icon_name;
         if (is_vertical_side(this.orientation)) {
@@ -1053,6 +1436,10 @@ class TrayDrawerApplet extends Applet.Applet {
         if (position < 0 || !neighbour) {
             return;
         }
+        // Tray groups keep their relative order, so the first one stays leftmost.
+        if (moved.uuid === UUID && neighbour.uuid === UUID) {
+            return;
+        }
 
         if (moved.order !== neighbour.order) {
             [moved.order, neighbour.order] = [neighbour.order, moved.order];
@@ -1072,13 +1459,17 @@ class TrayDrawerApplet extends Applet.Applet {
 
     // Hides chosen applets while collapsed and gives them back when expanded or in panel edit mode.
     sync_applets() {
-        let collapsed = !this.expanded && !this.in_edit_mode && !this.removed;
+        let collapsed = !this.expanded && !this.in_edit_mode && !this.removed && this.is_primary_instance();
         let current_actors = new Set();
 
         for (let [key, applet] of this.panel_applets()) {
+            // Tray groups are shown in the applet list but cannot be hidden.
+            if (key.startsWith(UUID + "#")) {
+                continue;
+            }
             let actor = applet.actor;
             current_actors.add(actor);
-            let should_hide = collapsed && !!this.hidden_applets[key];
+            let should_hide = collapsed && !!(this.hidden_applets || {})[key];
             let tracked = this.hidden_applet_actors.has(actor);
 
             if (should_hide && !tracked && actor.visible) {
@@ -1141,6 +1532,10 @@ class TrayDrawerApplet extends Applet.Applet {
         if (this.items.has(key) || this.is_role_replaced(proxy.name)) {
             return;
         }
+        // Icons owned by another instance are created there instead.
+        if (!this.owns_key("xapp:" + this.xapp_label(proxy))) {
+            return;
+        }
         this.items.set(key, new XAppItem(this, proxy));
         this.queue_place_items();
     }
@@ -1163,13 +1558,62 @@ class TrayDrawerApplet extends Applet.Applet {
                 this.items.delete(key);
             }
         }
-        for (let proxy of this.monitor.list_icons()) {
-            this.on_xapp_icon_added(proxy);
-        }
+        this.reconcile_items();
         if (this.xembed_enabled) {
             Main.statusIconDispatcher.redisplay();
         }
         this.queue_place_items();
+    }
+
+    // Creates and drops item actors so each instance only shows the icons it owns.
+    reconcile_items() {
+        if (this.removed) return;
+        let ids = this.instance_ids_in_order();
+
+        if (this.monitor) {
+            let present = new Set();
+            for (let proxy of this.monitor.list_icons()) {
+                present.add(this.xapp_key(proxy));
+                if (this.is_role_replaced(proxy.name)) continue;
+                let key = this.xapp_key(proxy);
+                let owned = this.owns_key("xapp:" + this.xapp_label(proxy), ids);
+                if (owned && !this.items.has(key)) {
+                    this.items.set(key, new XAppItem(this, proxy));
+                } else if (!owned && this.items.has(key)) {
+                    this.items.get(key).destroy();
+                    this.items.delete(key);
+                }
+            }
+            for (let [key, item] of [...this.items]) {
+                if (item.kind === "xapp" && !present.has(key)) {
+                    item.destroy();
+                    this.items.delete(key);
+                }
+            }
+        }
+
+        let present_icons = new Set();
+        for (let [role, icon] of this.xembed_icons) {
+            present_icons.add(icon);
+            this.reconcile_xembed_role(role, icon, ids);
+        }
+        for (let [key, item] of [...this.items]) {
+            if (item.kind === "xembed" && !present_icons.has(key)) {
+                item.destroy();
+                this.items.delete(key);
+            }
+        }
+    }
+
+    reconcile_xembed_role(role, icon, ids = this.instance_ids_in_order()) {
+        let owned = !this.is_role_replaced(role) && this.owns_key("xembed:" + role, ids);
+        let existing = this.items.get(icon);
+        if (owned && !existing) {
+            this.items.set(icon, new XEmbedItem(this, icon, role));
+        } else if (!owned && existing) {
+            existing.destroy();
+            this.items.delete(icon);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1186,18 +1630,51 @@ class TrayDrawerApplet extends Applet.Applet {
             return;
         }
 
-        if (this.dispatcher_needs_start()) {
-            Main.statusIconDispatcher.start(this.actor.get_parent().get_parent());
-            Main.statusIconDispatcher._tray_drawer_started = true;
+        this.listen_xembed();
+
+        // Only one instance drives the legacy tray; the rest just watch it.
+        if (!this.dispatcher_needs_start()) {
+            let owner = Main.statusIconDispatcher._tray_drawer_owner;
+            if (!owner || this.running_instances().indexOf(owner) === -1) {
+                Main.statusIconDispatcher._tray_drawer_owner = this;
+                this.xembed_enabled = true;
+                this.update_tray_orientation();
+                Main.statusIconDispatcher.redisplay();
+            }
+            return;
         }
+
+        Main.statusIconDispatcher.start(this.actor.get_parent().get_parent());
+        Main.statusIconDispatcher._tray_drawer_started = true;
+        Main.statusIconDispatcher._tray_drawer_owner = this;
         global.trayReloading = false;
         this.xembed_enabled = true;
 
         this.update_tray_orientation();
+        Main.statusIconDispatcher.redisplay();
+    }
+
+    // Every instance watches the legacy tray so icons can move between instances.
+    listen_xembed() {
+        if (this.xembed_listening || !Main.statusIconDispatcher) {
+            return;
+        }
+        this.xembed_listening = true;
         this.signals.connect(Main.statusIconDispatcher, "status-icon-added", (dispatcher, icon, role) => this.on_xembed_icon_added(icon, role));
         this.signals.connect(Main.statusIconDispatcher, "status-icon-removed", (dispatcher, icon) => this.on_xembed_icon_removed(icon));
         this.signals.connect(Main.statusIconDispatcher, "before-redisplay", () => this.clear_xembed_items());
-        Main.statusIconDispatcher.redisplay();
+    }
+
+    // A new instance learns about legacy icons that were added before it loaded.
+    adopt_xembed_registry() {
+        for (let instance of this.running_instances()) {
+            if (instance === this || !instance.xembed_icons) continue;
+            for (let [role, icon] of instance.xembed_icons) {
+                if (!this.xembed_icons.has(role)) {
+                    this.xembed_icons.set(role, icon);
+                }
+            }
+        }
     }
 
     // The tray manager takes the screen only once, so skip it after a reload or after the stock tray took it.
@@ -1246,12 +1723,18 @@ class TrayDrawerApplet extends Applet.Applet {
         if (this.systray_is_running() || this.is_role_replaced(role)) {
             return;
         }
-        global.log(`${UUID}: adding tray icon ${role}`);
-        this.items.set(icon, new XEmbedItem(this, icon, role));
+        this.xembed_icons.set(role, icon);
+        this.reconcile_xembed_role(role, icon);
         this.queue_place_items();
     }
 
     on_xembed_icon_removed(icon) {
+        for (let [role, registered] of this.xembed_icons) {
+            if (registered === icon) {
+                this.xembed_icons.delete(role);
+                break;
+            }
+        }
         let item = this.items.get(icon);
         if (item) {
             item.destroy();
@@ -1267,6 +1750,7 @@ class TrayDrawerApplet extends Applet.Applet {
                 this.items.delete(key);
             }
         }
+        this.xembed_icons.clear();
     }
 
     // ------------------------------------------------------------------------
@@ -1275,12 +1759,15 @@ class TrayDrawerApplet extends Applet.Applet {
 
     on_applet_added_to_panel() {
         this.removed = false;
+        this.listen_xembed();
         this.start_xembed();
         this.signals.connect(global.settings, "changed::enabled-applets", () => this.on_enabled_applets_changed());
 
+        this.adopt_xembed_registry();
         for (let proxy of this.monitor.list_icons()) {
             this.on_xapp_icon_added(proxy);
         }
+        this.reconcile_items();
         this.place_items();
 
         if (this.panel) {
@@ -1304,6 +1791,7 @@ class TrayDrawerApplet extends Applet.Applet {
         this.sync_applets_source_id = remove_source(this.sync_applets_source_id);
         this.place_items_source_id = remove_source(this.place_items_source_id);
         this.refill_source_id = remove_source(this.refill_source_id);
+        this.instance_count_source_id = remove_source(this.instance_count_source_id);
 
         for (let [actor, visible_id] of this.hidden_applet_actors) {
             if (!actor.is_finalized()) {
@@ -1317,6 +1805,7 @@ class TrayDrawerApplet extends Applet.Applet {
             item.destroy();
         }
         this.items.clear();
+        this.xembed_icons.clear();
 
         this.arrow_tooltip.destroy();
         this.settings.finalize();

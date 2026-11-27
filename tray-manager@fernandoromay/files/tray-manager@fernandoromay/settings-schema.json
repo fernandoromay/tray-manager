@@ -3,6 +3,16 @@
         "type": "header",
         "description": "Layout"
     },
+    "number-of-instances": {
+        "type": "spinbutton",
+        "default": 1,
+        "min": 1,
+        "max": 5,
+        "step": 1,
+        "units": "instances",
+        "description": "Tray groups",
+        "tooltip": "Each group is a separate applet that can be placed among the other panel applets."
+    },
     "arrow-position": {
         "type": "combobox",
         "default": "end",
@@ -11,7 +21,7 @@
             "At the beginning of the tray": "start"
         },
         "description": "Arrow position",
-        "tooltip": "Where the drawer arrow sits on the tray"
+        "tooltip": "Where the drawer arrow sits on the tray. The first tray keeps the arrow; the others have none."
     },
     "collapse-new-icons": {
         "type": "checkbox",
@@ -61,6 +71,10 @@
     "item-order": {
         "type": "generic",
         "default": []
+    },
+    "icon-instance": {
+        "type": "generic",
+        "default": {}
     },
     "hidden-applets": {
         "type": "generic",
