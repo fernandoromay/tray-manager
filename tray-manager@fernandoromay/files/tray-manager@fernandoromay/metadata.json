@@ -2,7 +2,6 @@
     "uuid": "tray-manager@fernandoromay",
     "name": "Tray Manager",
     "description": "Manage tray icons and panel applets from a collapsible drawer on the panel",
-    "icon": "view-more-horizontal-symbolic",
     "max-instances": 5,
     "author": "Fernando Romay",
     "version": "0.1.0",
