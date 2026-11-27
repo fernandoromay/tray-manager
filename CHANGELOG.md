@@ -9,3 +9,4 @@
 - Add translations for German, Spanish, French, Italian, Dutch, Portuguese and Russian
 - Add a one-command install script
 - Add the files required to publish the applet on Cinnamon Spices
+- Respect XDG_DATA_HOME and use the pushModal API when forwarding tray events

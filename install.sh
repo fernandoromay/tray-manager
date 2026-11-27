@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One-command install for Tray Manager.
 #   curl -fsSL https://raw.githubusercontent.com/fernandoromay/tray-manager/main/install.sh | bash
-# Downloads the release tarball, copies the applet into
-# ~/.local/share/cinnamon/applets/ and compiles the translations.
+# Downloads the release tarball, copies the applet into the user applets folder
+# (XDG_DATA_HOME or ~/.local/share) and compiles the translations.
 # Nothing of the repository is kept; run it again to update.
 set -euo pipefail
 
@@ -10,8 +10,9 @@ UUID="tray-manager@fernandoromay"
 TAG="v0.1.0"
 REPO="https://github.com/fernandoromay/tray-manager"
 URL="${TRAY_MANAGER_URL:-$REPO/archive/refs/tags/$TAG.tar.gz}"
-APPDIR="$HOME/.local/share/cinnamon/applets/$UUID"
-LOCALEDIR="$HOME/.local/share/locale"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPDIR="$DATA_HOME/cinnamon/applets/$UUID"
+LOCALEDIR="$DATA_HOME/locale"
 
 for cmd in curl tar; do
     command -v "$cmd" >/dev/null 2>&1 || {
