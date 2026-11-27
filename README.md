@@ -1,6 +1,4 @@
-# Tray Drawer
-
-<a href="https://liberapay.com/BeatLink/donate"><img alt="Donate using Liberapay" src="https://liberapay.com/assets/widgets/donate.svg"></a> <a href="https://ko-fi.com/I4V52ANK6N"><img alt="Support me on Ko-fi" src="https://ko-fi.com/img/githubbutton_sm.svg"></a>
+# Tray Manager
 
 ![The drawer expanding and collapsing on the panel](screenshot.gif)
 
@@ -43,6 +41,8 @@ XApp icon a second time.
 
 New icons start hidden; turn off *Hide new tray icons* in the settings to keep them on the panel.
 
-## License
+## License and Attribution
 
-GPL-3.0-or-later.
+- Original work Copyright (C) BeatLink (*Tray Drawer*).
+- Modified work Copyright (C) 2026 Fernando Romay (*Tray Manager*).
+- Licensed under the [GNU General Public License v3.0 or later](LICENSE).

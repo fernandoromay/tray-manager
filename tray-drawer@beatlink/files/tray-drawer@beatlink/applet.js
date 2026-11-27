@@ -1,6 +1,10 @@
-// Tray Drawer: one tray for XApp, StatusNotifier and legacy XEmbed icons.
+// Tray Manager: one tray for XApp, StatusNotifier and legacy XEmbed icons.
 // Icons and other panel applets marked as hidden are tucked away in a drawer that slides
 // out along the panel.
+//
+// Original work Copyright (C) BeatLink
+// Modified work Copyright (C) 2026 Fernando Romay
+// Released under the GNU General Public License v3.0 or later.
 
 const Applet = imports.ui.applet;
 const AppletManager = imports.ui.appletManager;
