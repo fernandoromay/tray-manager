@@ -23,7 +23,7 @@ const St = imports.gi.St;
 const Tooltips = imports.ui.tooltips;
 const XApp = imports.gi.XApp;
 
-const UUID = "tray-drawer@beatlink";
+const UUID = "tray-manager@fernandoromay";
 const SYSTRAY_UUID = "systray@cinnamon.org";
 const XAPP_STATUS_UUID = "xapp-status@cinnamon.org";
 const XAPP_NAME_PREFIX = "org.x.StatusIcon.";

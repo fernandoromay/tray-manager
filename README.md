@@ -14,11 +14,11 @@ do not need to see.
 ## Install
 
 ```sh
-ln -s "$PWD/tray-drawer@beatlink/files/tray-drawer@beatlink" \
-    ~/.local/share/cinnamon/applets/tray-drawer@beatlink
+ln -s "$PWD/tray-manager@fernandoromay/files/tray-manager@fernandoromay" \
+    ~/.local/share/cinnamon/applets/tray-manager@fernandoromay
 ```
 
-Then add **Tray Drawer** from *System Settings → Applets*, and remove the stock
+Then add **Tray Manager** from *System Settings → Applets*, and remove the stock
 **System Tray** and **XApp Status Applet**. This applet does both of their jobs; while the stock
 System Tray is running it keeps the legacy XEmbed icons, and the XApp Status Applet would show every
 XApp icon a second time.
