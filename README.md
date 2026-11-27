@@ -40,6 +40,8 @@ XApp icon a second time.
   moved or removed.
 
 New icons start hidden; turn off *Hide new tray icons* in the settings to keep them on the panel.
+The *Arrow position* setting chooses whether the drawer arrow sits at the end of the tray (default)
+or at its beginning.
 
 ## License and Attribution
 

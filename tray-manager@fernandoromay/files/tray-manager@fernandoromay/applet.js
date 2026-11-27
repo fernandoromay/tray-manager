@@ -33,6 +33,7 @@ const XEMBED_REVEAL_DELAY = 1000;
 const XEMBED_QUICK_REVEAL_DELAY = 100;
 const RECENT_ROLE_TIME = 5 * 1000 * 1000;
 const PANEL_ZONES = ["left", "center", "right"];
+const ARROW_AT_START = "start";
 
 Gettext.bindtextdomain(UUID, GLib.get_home_dir() + "/.local/share/locale");
 
@@ -418,6 +419,7 @@ class DrawerClip extends St.Widget {
     _init(vertical) {
         super._init({ clip_to_allocation: true, visible: false });
         this.vertical = vertical;
+        this.arrow_at_start = false;
     }
 
     vfunc_get_preferred_width(for_height) {
@@ -452,12 +454,22 @@ class DrawerClip extends St.Widget {
             let [, natural_height] = row.get_preferred_height(width);
             row_box.x1 = 0;
             row_box.x2 = width;
-            row_box.y1 = height - natural_height;
-            row_box.y2 = height;
+            if (this.arrow_at_start) {
+                row_box.y1 = 0;
+                row_box.y2 = natural_height;
+            } else {
+                row_box.y1 = height - natural_height;
+                row_box.y2 = height;
+            }
         } else {
             let [, natural_width] = row.get_preferred_width(height);
-            row_box.x1 = width - natural_width;
-            row_box.x2 = width;
+            if (this.arrow_at_start) {
+                row_box.x1 = 0;
+                row_box.x2 = natural_width;
+            } else {
+                row_box.x1 = width - natural_width;
+                row_box.x2 = width;
+            }
             row_box.y1 = 0;
             row_box.y2 = height;
         }
@@ -530,6 +542,7 @@ class TrayDrawerApplet extends Applet.Applet {
         this.settings.bind("item-visibility", "item_visibility", on_layout_changed);
         this.settings.bind("item-order", "item_order", on_layout_changed);
         this.settings.bind("hidden-applets", "hidden_applets", () => this.sync_applets());
+        this.settings.bind("arrow-position", "arrow_position", () => this.apply_arrow_position());
         this.settings.bind("expand-on-hover", "expand_on_hover");
         this.settings.bind("hover-delay", "hover_delay");
         this.settings.bind("auto-collapse", "auto_collapse");
@@ -596,10 +609,22 @@ class TrayDrawerApplet extends Applet.Applet {
         this.arrow_button.connect("enter-event", () => this.on_arrow_entered());
         this.arrow_button.connect("scroll-event", (actor, event) => this.on_arrow_scrolled(event));
 
-        // The arrow comes last so it stays put under the pointer while the drawer opens.
         this.actor.add_actor(this.pinned_box);
         this.actor.add_actor(this.drawer_clip);
         this.actor.add_actor(this.arrow_button);
+        this.apply_arrow_position();
+    }
+
+    // Puts the arrow at the chosen end of the tray and keeps the drawer row pressed against it.
+    apply_arrow_position() {
+        let at_start = this.arrow_position === ARROW_AT_START;
+        let last = this.actor.get_children().length - 1;
+
+        this.actor.set_child_at_index(this.arrow_button, at_start ? 0 : last);
+        this.actor.set_child_at_index(this.pinned_box, at_start ? last : 0);
+
+        this.drawer_clip.arrow_at_start = at_start;
+        this.drawer_clip.queue_relayout();
     }
 
     build_context_menu() {

@@ -3,6 +3,16 @@
         "type": "header",
         "description": "Layout"
     },
+    "arrow-position": {
+        "type": "combobox",
+        "default": "end",
+        "options": {
+            "At the end of the tray": "end",
+            "At the beginning of the tray": "start"
+        },
+        "description": "Arrow position",
+        "tooltip": "Where the drawer arrow sits on the tray"
+    },
     "collapse-new-icons": {
         "type": "checkbox",
         "default": true,
