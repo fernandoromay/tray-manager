@@ -9,15 +9,20 @@ A Cinnamon panel applet that hosts every kind of tray icon in one place and tuck
   `xapp-sn-watcher` turns these into XApp icons), and legacy XEmbed icons.
 - **Hides other applets too**: pick any applet on the same panel and it disappears while the tray
   is collapsed.
-- **Several trays**: up to five tray instances on the panel, each showing its own icons, so other
+- **Several trays**: up to five tray groups on the panel, each showing its own icons, so other
   applets can be placed between them.
 
 ## Install
 
 ```sh
-ln -s "$PWD/tray-manager@fernandoromay/files/tray-manager@fernandoromay" \
-    ~/.local/share/cinnamon/applets/tray-manager@fernandoromay
+curl -fsSL https://raw.githubusercontent.com/fernandoromay/tray-manager/main/install.sh | bash
 ```
+
+The script copies the applet into `~/.local/share/cinnamon/applets/` and compiles the
+available translations; nothing else is kept, so run the same command again to update.
+
+Tray Manager can also be installed directly from Cinnamon Spices
+(*System Settings → Applets → Download*).
 
 Then add **Tray Manager** from *System Settings → Applets*, and remove the stock **System Tray** and **XApp Status Applet**. This applet does both of their jobs; while the stock System Tray is running it keeps the legacy XEmbed icons, and the XApp Status Applet would show every XApp icon a second time.
 
